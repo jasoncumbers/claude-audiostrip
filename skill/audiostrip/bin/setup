@@ -1,0 +1,61 @@
+#!/bin/bash
+# One-time setup: check the tools, then find or download the whisper model.
+#
+#   bin/setup              check everything; say what's missing
+#   bin/setup --download   also download the large-v3 model (~3 GB) if it isn't there
+#
+# The model lives at ${XDG_CACHE_HOME:-~/.cache}/audiostrip/ggml-large-v3.bin unless WHISPER_MODEL points elsewhere.
+
+set -euo pipefail
+
+MODEL_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/audiostrip"
+TARGET="${WHISPER_MODEL:-$MODEL_DIR/ggml-large-v3.bin}"
+URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin"
+
+missing=0
+for tool in yt-dlp ffmpeg whisper-cli python3; do
+  if command -v "$tool" >/dev/null; then echo "ok       $tool"; else echo "MISSING  $tool"; missing=1; fi
+done
+is_model() { [ "$(head -c 4 "$1" 2>/dev/null | od -An -c | tr -d ' \n')" = "lmgg" ]; }   # whisper.cpp model magic
+
+if [ "$missing" -eq 1 ]; then
+  echo
+  echo "Install what's missing. macOS:  brew install yt-dlp ffmpeg whisper-cpp"
+  echo "Linux: install yt-dlp and ffmpeg from your package manager, and build whisper.cpp (it provides whisper-cli)."
+  echo "Only yt-dlp and ffmpeg are needed to rip audio; whisper-cli is only for transcripts."
+fi
+
+echo
+if [ -f "$TARGET" ]; then
+  if is_model "$TARGET"; then echo "ok       model at $TARGET"; else echo "BAD      $TARGET isn't a whisper.cpp model file"; missing=1; fi
+  exit "$missing"
+fi
+if [ "${1:-}" = "--download" ]; then
+  mkdir -p "$(dirname "$TARGET")"
+  if [ -s "$TARGET.part" ] && ! is_model "$TARGET.part"; then
+    echo "The earlier partial download isn't a model file (a login page, perhaps); starting over."
+    rm -f "$TARGET.part"
+  fi
+  echo "Downloading the whisper large-v3 model (~3 GB) to $TARGET ..."
+  if ! curl -L --fail -C - -o "$TARGET.part" "$URL"; then
+    echo "The download failed or was interrupted. Run '$0 --download' again to resume it." >&2
+    exit 1
+  fi
+  size=$(wc -c < "$TARGET.part" | tr -d ' ')
+  if [ "$size" -lt 3000000000 ]; then
+    echo "The download is only $size bytes (expected about 3.1 GB). Run '$0 --download' again to resume it." >&2
+    exit 1
+  fi
+  if ! is_model "$TARGET.part"; then
+    rm -f "$TARGET.part"
+    echo "What downloaded isn't a whisper.cpp model file, so it was deleted. Check your connection and try again." >&2
+    exit 1
+  fi
+  mv "$TARGET.part" "$TARGET"
+  echo "ok       model at $TARGET"
+  exit "$missing"
+else
+  echo "No whisper model yet (only needed for transcripts). To download it (~3 GB):"
+  echo "  $0 --download"
+  echo "Or point at one you already have:  export WHISPER_MODEL=/path/to/ggml-large-v3.bin"
+fi

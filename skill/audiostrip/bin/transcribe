@@ -1,0 +1,99 @@
+#!/bin/bash
+# Transcribe long audio/video locally with whisper.cpp, in parallel.
+#
+# Usage: bin/transcribe <input-file> [output.txt] [model.bin]
+#
+# Splits into 20-minute chunks and runs several whisper workers at once instead
+# of one long serial pass, then stitches the pieces back with corrected absolute
+# timestamps.
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+INPUT="${1:?Usage: $0 <input-file> [output.txt] [model.bin]}"
+if [ -n "${2:-}" ]; then
+  OUTPUT="$2"
+else
+  base="$(basename "$INPUT")"; base="${base%.*}"
+  OUTPUT="$(dirname "$INPUT")/${base:-recording}_transcript.txt"
+fi
+MODEL=""
+for candidate in "${3:-}" "${WHISPER_MODEL:-}" "${XDG_CACHE_HOME:-$HOME/.cache}/audiostrip/ggml-large-v3.bin"; do
+  if [ -n "$candidate" ] && [ -f "$candidate" ]; then MODEL="$candidate"; break; fi
+done
+if [ -z "$MODEL" ]; then
+  echo "No whisper model found. Run $REPO/bin/setup, or export WHISPER_MODEL=/path/to/ggml-*.bin" >&2
+  exit 1
+fi
+
+CHUNK_SECS="${CHUNK_SECS:-1200}"   # 20 minutes
+# Each worker loads its own copy of the model (~3-4 GB for large-v3), so the default scales with memory:
+# one worker per 16 GB, between 1 and 4.
+mem_gb() {
+  local bytes
+  bytes="$(sysctl -n hw.memsize 2>/dev/null || awk '/MemTotal/ {print $2 * 1024}' /proc/meminfo 2>/dev/null || echo 0)"
+  echo $(( ${bytes:-0} / 1073741824 ))
+}
+DEFAULT_JOBS=$(( $(mem_gb) / 16 )); [ "$DEFAULT_JOBS" -lt 1 ] && DEFAULT_JOBS=1; [ "$DEFAULT_JOBS" -gt 4 ] && DEFAULT_JOBS=4
+JOBS="${JOBS:-$DEFAULT_JOBS}"      # concurrent whisper workers
+THREADS="${THREADS:-4}"            # threads per worker
+
+[ -f "$INPUT" ] || { echo "No such file: $INPUT" >&2; exit 1; }
+command -v ffmpeg >/dev/null      || { echo "ffmpeg missing (brew install ffmpeg)" >&2; exit 1; }
+command -v whisper-cli >/dev/null || { echo "whisper-cli missing (brew install whisper-cpp)" >&2; exit 1; }
+
+# Chunks are large; keep them out of the repo and clean up even on failure.
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+mkdir -p "$(dirname "$OUTPUT")"
+
+echo "→ Converting to 16 kHz mono and splitting into ${CHUNK_SECS}s chunks..."
+ffmpeg -v error -i "$INPUT" -ar 16000 -ac 1 -c:a pcm_s16le \
+  -f segment -segment_time "$CHUNK_SECS" -reset_timestamps 1 \
+  "$WORK/part_%03d.wav" -y
+
+COUNT="$(find "$WORK" -name 'part_*.wav' | wc -l | tr -d ' ')"
+echo "→ $COUNT chunks · $JOBS at a time · $(basename "$MODEL")"
+
+# A failed worker leaves no .srt for its chunk; the stitcher reports the gap
+# rather than silently emitting a transcript with a hole in it.
+# The chunk path goes in as a positional arg, not via -I{}: macOS xargs caps an
+# -I replacement at 255 bytes, which the full command with the model path exceeds.
+export MODEL THREADS
+find "$WORK" -name 'part_*.wav' -print0 | sort -z | xargs -0 -n 1 -P "$JOBS" \
+  sh -c 'whisper-cli -m "$MODEL" -f "$1" -osrt -of "$1" -t "$THREADS" -np >/dev/null 2>&1 || echo "worker failed: $1" >&2' _
+
+DONE="$(find "$WORK" -name 'part_*.wav.srt' | wc -l | tr -d ' ')"
+[ "$DONE" -eq "$COUNT" ] || echo "⚠️  $DONE/$COUNT chunks transcribed — transcript will have gaps" >&2
+
+# Whisper can lock onto one caption and repeat it for minutes, overwriting real
+# speech. Redo any looping chunk with -mc 0 (no carried-over context), which
+# breaks the loop; the clean chunks keep their context-aware first pass.
+LOOPED=0
+while IFS= read -r -d '' SRT; do
+  NUM="$(basename "$SRT")"; NUM="${NUM#part_}"; NUM="$((10#${NUM%%.*}))"
+  OFFSET=$((NUM * CHUNK_SECS))
+  status=0; python3 "$REPO/lib/loopcheck.py" "$SRT" "$OFFSET" >/dev/null || status=$?
+  [ "$status" -eq 0 ] && continue
+  if [ "$status" -ne 1 ]; then echo "⚠️  couldn't check chunk $((NUM + 1)) for loops; kept as is" >&2; continue; fi
+  WAV="${SRT%.srt}"
+  echo "→ Repetition loop in chunk $((NUM + 1)) — retranscribing without context..."
+  whisper-cli -m "$MODEL" -f "$WAV" -osrt -of "$WAV" -t $((JOBS * THREADS)) -mc 0 -np >/dev/null 2>&1 \
+    || echo "worker failed on retry: $WAV" >&2
+  status=0; python3 "$REPO/lib/loopcheck.py" "$SRT" "$OFFSET" >&2 || status=$?
+  [ "$status" -eq 1 ] && LOOPED=1
+done < <(find "$WORK" -name 'part_*.wav.srt' -print0 | sort -z)
+
+echo "→ Stitching..."
+python3 "$REPO/lib/stitch.py" "$WORK" "$OUTPUT" "$CHUNK_SECS"
+
+case "$OUTPUT" in
+  *.txt|*.TXT) TXT="$OUTPUT"; SRT_OUT="${OUTPUT%.*}.srt" ;;
+  *.srt|*.SRT) TXT="${OUTPUT%.*}.txt"; SRT_OUT="$OUTPUT" ;;
+  *)           TXT="$OUTPUT"; SRT_OUT="$OUTPUT.srt" ;;
+esac
+echo "✅ $TXT"
+echo "✅ $SRT_OUT"
+[ "$LOOPED" -eq 0 ] || echo "⚠️  Repetition loops survived the retry (times above) — those stretches are missing real speech" >&2

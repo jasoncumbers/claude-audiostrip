@@ -1,0 +1,75 @@
+#!/bin/bash
+# Rip audio from a YouTube (or any yt-dlp-supported) URL, optionally transcribe it.
+#
+# Usage:
+#   bin/audiostrip <url> [-o output-dir] [-n name] [--transcribe]
+#
+# Defaults to MP3 into ~/Downloads. See the skill's README.md for the 403 recovery ladder:
+# YouTube rotates which player clients get served real media, so the client
+# list below is the current working combo, not a permanent answer.
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+URL=""
+OUT_DIR="$HOME/Downloads"
+NAME=""
+TRANSCRIBE=0
+CLIENTS="${YTDLP_CLIENTS:-mweb,web}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--out)        OUT_DIR="${2:?-o needs a directory}"; shift 2 ;;
+    -n|--name)       NAME="${2:?-n needs a name}"; shift 2 ;;
+    --transcribe|-t) TRANSCRIBE=1; shift ;;
+    -h|--help)       sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*)              echo "Unknown flag: $1" >&2; exit 1 ;;
+    *)               URL="$1"; shift ;;
+  esac
+done
+
+[ -n "$URL" ] || { echo "Usage: $0 <url> [-o dir] [-n name] [--transcribe]" >&2; exit 1; }
+
+command -v yt-dlp >/dev/null || { echo "yt-dlp missing (brew install yt-dlp)" >&2; exit 1; }
+command -v ffmpeg >/dev/null || { echo "ffmpeg missing (brew install ffmpeg)" >&2; exit 1; }
+
+# A ?t=/&t= seek offset is meaningless for full-audio extraction and can confuse
+# the extractor, so drop it.
+URL="${URL%%&t=*}"
+URL="${URL%%\?t=*}"
+
+OUT_DIR="${OUT_DIR/#\~/$HOME}"
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"     # absolute, so nothing depends on the current folder
+
+TEMPLATE="${NAME:-%(title)s}.%(ext)s"
+LOG="$(mktemp)"; PATHS="$(mktemp)"
+trap 'rm -f "$LOG" "$PATHS"' EXIT
+
+echo "→ Ripping audio to $OUT_DIR ..."
+# yt-dlp prints the final file's path itself (after conversion), including when the file was already downloaded.
+if ! (cd "$OUT_DIR" && yt-dlp -x --audio-format mp3 --audio-quality 0 \
+        --no-playlist --no-mtime \
+        --extractor-args "youtube:player_client=$CLIENTS" \
+        -o "$TEMPLATE" \
+        --print after_move:filepath --no-simulate \
+        "$URL" >"$PATHS" 2>"$LOG"); then
+  tail -5 "$LOG" >&2
+  echo "The rip failed. Read the error above and use the 403 ladder in README.md next to SKILL.md." >&2
+  exit 1
+fi
+
+MP3="$(grep -v '^[[:space:]]*$' "$PATHS" | tail -1)"
+if [ -z "$MP3" ] || [ ! -f "$MP3" ]; then
+  tail -5 "$LOG" >&2
+  echo "yt-dlp finished but didn't report a saved file. Read the output above." >&2
+  exit 1
+fi
+
+echo "✅ $MP3 ($(du -h "$MP3" | cut -f1))"
+
+if [ "$TRANSCRIBE" -eq 1 ]; then
+  echo
+  "$REPO/bin/transcribe" "$MP3" "${MP3%.*}.txt"
+fi
